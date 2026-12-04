@@ -1,0 +1,900 @@
+import base64
+import getpass
+import html
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+CONFIG_PATH = Path.home() / ".obsidian_git_sync.json"
+MAX_HISTORY = 10
+
+DEFAULT_GITIGNORE = """# Obsidian локальное состояние (часто вызывает конфликты между ОС)
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/cache
+
+# Системные файлы Windows / macOS / Linux
+.DS_Store
+Thumbs.db
+desktop.ini
+"""
+
+DARK_STYLESHEET = """
+QMainWindow, QWidget {
+    background-color: #1e1e1e;
+    color: #dcddde;
+    font-family: "Segoe UI", "Inter", "SF Pro Text", sans-serif;
+    font-size: 13px;
+}
+
+QLabel#Title {
+    font-size: 18px;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+QLabel#SectionLabel {
+    color: #9e9ea7;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QLabel#StatusBadge {
+    background-color: #262626;
+    border: 1px solid #383838;
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: #b9bbbe;
+}
+
+QLineEdit, QComboBox {
+    background-color: #262626;
+    border: 1px solid #3a3a3a;
+    border-radius: 6px;
+    padding: 7px 10px;
+    color: #ececec;
+    selection-background-color: #7f6df2;
+}
+
+QLineEdit:focus, QComboBox:focus {
+    border: 1px solid #7f6df2;
+}
+
+QComboBox QLineEdit {
+    background-color: transparent;
+    border: none;
+    padding: 0px;
+}
+
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
+
+QComboBox::down-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid #9e9ea7;
+}
+
+QComboBox QAbstractItemView {
+    background-color: #262626;
+    border: 1px solid #3a3a3a;
+    color: #ececec;
+    selection-background-color: #6c5ce7;
+    selection-color: #ffffff;
+    outline: 0;
+}
+
+QPushButton {
+    background-color: #323236;
+    border: 1px solid #44444a;
+    border-radius: 6px;
+    padding: 8px 14px;
+    color: #ececec;
+    font-weight: 600;
+}
+
+QPushButton:hover {
+    background-color: #3f3f46;
+}
+
+QPushButton:pressed {
+    background-color: #2a2a2e;
+}
+
+QPushButton:disabled {
+    background-color: #262629;
+    color: #66666e;
+    border-color: #303034;
+}
+
+QPushButton#SmallBtn {
+    padding: 4px 12px;
+    font-size: 12px;
+}
+
+QPushButton#PullBtn {
+    background-color: #256f4d;
+    border: 1px solid #2f8a60;
+    font-size: 14px;
+    padding: 12px;
+}
+
+QPushButton#PullBtn:hover {
+    background-color: #2d845c;
+}
+
+QPushButton#PushBtn {
+    background-color: #6c5ce7;
+    border: 1px solid #7f6df2;
+    font-size: 14px;
+    padding: 12px;
+}
+
+QPushButton#PushBtn:hover {
+    background-color: #7d6ef0;
+}
+
+QTextEdit#LogBox {
+    background-color: #141416;
+    border: 1px solid #2e2e32;
+    border-radius: 6px;
+    padding: 8px;
+    font-family: "JetBrains Mono", "Cascadia Code", "SF Mono", "Consolas", monospace;
+    font-size: 12px;
+    color: #d0d0d5;
+}
+
+QFrame#Divider {
+    background-color: #2f2f34;
+    max-height: 1px;
+}
+"""
+
+
+def resolve_git_environment() -> tuple[str | None, dict[str, str], bool]:
+    """Ищет встроенный bundled_git рядом с приложением, иначе берет системный git."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates = [
+            exe_dir / "bundled_git",
+            exe_dir.parent / "Resources" / "bundled_git",  # macOS .app bundle
+        ]
+    else:
+        candidates = [Path(__file__).resolve().parent / "bundled_git"]
+
+    for git_root in candidates:
+        if not git_root.is_dir():
+            continue
+
+        if sys.platform == "win32":
+            git_bin = git_root / "cmd" / "git.exe"
+            if git_bin.is_file():
+                env["PATH"] = f"{git_root / 'cmd'};{env.get('PATH', '')}"
+                return str(git_bin), env, True
+        else:
+            git_bin = git_root / "bin" / "git"
+            if git_bin.is_file():
+                env["PATH"] = f"{git_root / 'bin'}:{env.get('PATH', '')}"
+                exec_path = git_root / "libexec" / "git-core"
+                if exec_path.is_dir():
+                    env["GIT_EXEC_PATH"] = str(exec_path)
+                tmpl_dir = git_root / "share" / "git-core" / "templates"
+                if tmpl_dir.is_dir():
+                    env["GIT_TEMPLATE_DIR"] = str(tmpl_dir)
+                ca_file = git_root / "ssl" / "cacert.pem"
+                if ca_file.is_file():
+                    env["GIT_SSL_CAINFO"] = str(ca_file)
+                env["GIT_CONFIG_NOSYSTEM"] = "1"
+                return str(git_bin), env, True
+
+    return shutil.which("git"), env, False
+
+
+GIT_BIN, BASE_GIT_ENV, IS_BUNDLED_GIT = resolve_git_environment()
+
+
+def run_git(
+    cwd: Path, args: list[str], token: str = ""
+) -> tuple[int, str, str]:
+    """Запускает встроенный или системный git без окна консоли и с поддержкой кириллицы."""
+    if not GIT_BIN:
+        return 1, "", "Git не найден."
+
+    env = BASE_GIT_ENV.copy()
+    cmd = [GIT_BIN, "-c", "core.quotepath=false"]
+
+    if token:
+        b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        cmd.extend(["-c", f"http.extraHeader=AUTHORIZATION: basic {b64}"])
+        env["GCM_INTERACTIVE"] = "never"
+
+    cmd.extend(args)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        creationflags=creationflags,
+    )
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def is_auth_error(err: str) -> bool:
+    markers = (
+        "Authentication failed",
+        "Permission denied",
+        "could not read Username",
+        "terminal prompts disabled",
+        "Repository not found",
+        "403",
+    )
+    return any(m in err for m in markers)
+
+
+def ensure_git_identity(vault: Path, log):
+    """Если на ПК не заданы user.name / user.email, прописывает их локально в репо."""
+    _, name, _ = run_git(vault, ["config", "user.name"])
+    _, email, _ = run_git(vault, ["config", "user.email"])
+
+    user = getpass.getuser() or "obsidian"
+    if not name:
+        run_git(vault, ["config", "user.name", user])
+        log(f"Локально задан git user.name = {user}", "info")
+    if not email:
+        default_email = f"{user}@obsidian.local"
+        run_git(vault, ["config", "user.email", default_email])
+        log(f"Локально задан git user.email = {default_email}", "info")
+
+
+class GitWorker(QThread):
+    log_signal = Signal(str, str)
+    done_signal = Signal(bool)
+
+    def __init__(self, task_fn):
+        super().__init__()
+        self.task_fn = task_fn
+
+    def run(self):
+        try:
+            ok = self.task_fn(self.log_signal.emit)
+            self.done_signal.emit(bool(ok))
+        except Exception as exc:
+            self.log_signal.emit(f"Критическая ошибка: {exc}", "err")
+            self.done_signal.emit(False)
+
+
+class ObsidianSyncWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Obsidian Git Sync")
+        self.setMinimumSize(660, 580)
+        self.worker: GitWorker | None = None
+        self._loading_config = False
+        self.recent_paths: list[str] = []
+        self.recent_remotes: list[str] = []
+
+        self._build_ui()
+        self._load_config()
+        self._check_git_installed()
+        self.refresh_status()
+
+    def _make_history_combo(self, placeholder: str) -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        combo.setMinimumContentsLength(10)
+        if combo.lineEdit() is not None:
+            combo.lineEdit().setPlaceholderText(placeholder)
+        return combo
+
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(11)
+
+        # Заголовок
+        header_row = QHBoxLayout()
+        title = QLabel("Obsidian Git Sync")
+        title.setObjectName("Title")
+        header_row.addWidget(title)
+        header_row.addStretch()
+
+        self.refresh_btn = QPushButton("Обновить статус")
+        self.refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.refresh_btn.clicked.connect(self.refresh_status)
+        header_row.addWidget(self.refresh_btn)
+        layout.addLayout(header_row)
+
+        # Статус репозитория
+        self.status_badge = QLabel("Статус: папка не выбрана")
+        self.status_badge.setObjectName("StatusBadge")
+        layout.addWidget(self.status_badge)
+
+        # Выбор папки хранилища
+        lbl_folder = QLabel("Папка хранилища Obsidian")
+        lbl_folder.setObjectName("SectionLabel")
+        layout.addWidget(lbl_folder)
+
+        folder_row = QHBoxLayout()
+        self.path_input = self._make_history_combo("Путь к папке с конспектами...")
+        self.path_input.editTextChanged.connect(lambda _: self._save_config())
+        self.path_input.activated.connect(lambda _: self._on_path_changed())
+        if self.path_input.lineEdit() is not None:
+            self.path_input.lineEdit().editingFinished.connect(self._on_path_changed)
+        folder_row.addWidget(self.path_input, stretch=1)
+
+        self.browse_btn = QPushButton("Обзор...")
+        self.browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.browse_btn.clicked.connect(self.browse_folder)
+        folder_row.addWidget(self.browse_btn)
+        layout.addLayout(folder_row)
+
+        # URL репозитория, ветка и кнопка инициализации
+        repo_grid = QGridLayout()
+        repo_grid.setHorizontalSpacing(8)
+        repo_grid.setVerticalSpacing(6)
+        repo_grid.setColumnStretch(0, 1)
+
+        lbl_remote = QLabel("Git-репозиторий (HTTPS или SSH)")
+        lbl_remote.setObjectName("SectionLabel")
+        lbl_branch = QLabel("Ветка")
+        lbl_branch.setObjectName("SectionLabel")
+
+        self.remote_input = self._make_history_combo(
+            "https://github.com/user/obsidian-notes.git"
+        )
+        self.remote_input.editTextChanged.connect(lambda _: self._save_config())
+        self.remote_input.activated.connect(lambda _: self._save_config())
+
+        self.branch_input = QLineEdit("main")
+        self.branch_input.setFixedWidth(110)
+        self.branch_input.textChanged.connect(lambda _: self._save_config())
+
+        self.init_btn = QPushButton("Инициализировать")
+        self.init_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.init_btn.clicked.connect(self.start_init)
+
+        repo_grid.addWidget(lbl_remote, 0, 0)
+        repo_grid.addWidget(lbl_branch, 0, 1)
+        repo_grid.addWidget(self.remote_input, 1, 0)
+        repo_grid.addWidget(self.branch_input, 1, 1)
+        repo_grid.addWidget(self.init_btn, 1, 2)
+        layout.addLayout(repo_grid)
+
+        # Токен GitHub (опционально, для приватных репозиториев без настройки Git)
+        lbl_token = QLabel("Токен GitHub (опционально — нужен для приватного HTTPS-репо на новом ПК)")
+        lbl_token.setObjectName("SectionLabel")
+        layout.addWidget(lbl_token)
+
+        self.token_input = QLineEdit()
+        self.token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_input.setPlaceholderText("ghp_... или github_pat_... (можно оставить пустым, если Git уже авторизован)")
+        self.token_input.textChanged.connect(lambda _: self._save_config())
+        layout.addWidget(self.token_input)
+
+        # Разделитель
+        divider = QFrame()
+        divider.setObjectName("Divider")
+        layout.addWidget(divider)
+
+        # Комментарий коммита
+        self.commit_input = QLineEdit()
+        self.commit_input.setPlaceholderText(
+            "Комментарий к коммиту (оставьте пустым для авто-даты и имени ПК)"
+        )
+        layout.addWidget(self.commit_input)
+
+        # Главные кнопки
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(12)
+
+        self.pull_btn = QPushButton("↓  Загрузить (Pull)")
+        self.pull_btn.setObjectName("PullBtn")
+        self.pull_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pull_btn.clicked.connect(self.start_pull)
+        actions_row.addWidget(self.pull_btn)
+
+        self.push_btn = QPushButton("↑  Выгрузить (Force Push)")
+        self.push_btn.setObjectName("PushBtn")
+        self.push_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.push_btn.clicked.connect(self.start_push)
+        actions_row.addWidget(self.push_btn)
+        layout.addLayout(actions_row)
+
+        # Лог операций
+        log_header = QHBoxLayout()
+        lbl_log = QLabel("Лог Git")
+        lbl_log.setObjectName("SectionLabel")
+        log_header.addWidget(lbl_log)
+        log_header.addStretch()
+
+        clear_btn = QPushButton("Очистить")
+        clear_btn.setObjectName("SmallBtn")
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_btn.clicked.connect(lambda: self.log_box.clear())
+        log_header.addWidget(clear_btn)
+        layout.addLayout(log_header)
+
+        self.log_box = QTextEdit()
+        self.log_box.setObjectName("LogBox")
+        self.log_box.setReadOnly(True)
+        layout.addWidget(self.log_box, stretch=1)
+
+    def append_log(self, text: str, level: str = "info"):
+        colors = {
+            "cmd": "#7aa2f7",
+            "info": "#c0caf5",
+            "ok": "#73daca",
+            "err": "#f7768e",
+        }
+        color = colors.get(level, "#c0caf5")
+        safe_text = html.escape(text).replace("\n", "<br>")
+        self.log_box.append(f'<span style="color:{color};">{safe_text}</span>')
+        cursor = self.log_box.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.log_box.setTextCursor(cursor)
+
+    def _check_git_installed(self):
+        if not GIT_BIN:
+            self.append_log(
+                "Git не найден ни внутри приложения, ни в системе.",
+                "err",
+            )
+            self._set_busy(True)
+        elif IS_BUNDLED_GIT:
+            self.append_log("Режим автономии: используется встроенный Git.", "ok")
+
+    def _push_history(self, items: list[str], value: str) -> list[str]:
+        val = value.strip()
+        if not val:
+            return items
+        cleaned = [x for x in items if x != val]
+        cleaned.insert(0, val)
+        return cleaned[:MAX_HISTORY]
+
+    def _sync_combo_items(self, combo: QComboBox, items: list[str], current: str):
+        self._loading_config = True
+        try:
+            combo.clear()
+            combo.addItems(items)
+            combo.setCurrentText(current)
+        finally:
+            self._loading_config = False
+
+    def _remember_current_inputs(self):
+        path_val = self.path_input.currentText().strip()
+        remote_val = self.remote_input.currentText().strip()
+
+        self.recent_paths = self._push_history(self.recent_paths, path_val)
+        self.recent_remotes = self._push_history(self.recent_remotes, remote_val)
+
+        self._sync_combo_items(self.path_input, self.recent_paths, path_val)
+        self._sync_combo_items(self.remote_input, self.recent_remotes, remote_val)
+        self._save_config()
+
+    def _load_config(self):
+        if not CONFIG_PATH.exists():
+            return
+        self._loading_config = True
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            vault_path = data.get("vault_path", "").strip()
+            remote_url = data.get("remote_url", "").strip()
+            branch = (data.get("branch", "main") or "main").strip()
+            token = data.get("token", "").strip()
+
+            self.recent_paths = [
+                p for p in data.get("recent_paths", []) if isinstance(p, str) and p.strip()
+            ]
+            self.recent_remotes = [
+                r for r in data.get("recent_remotes", []) if isinstance(r, str) and r.strip()
+            ]
+
+            self.recent_paths = self._push_history(self.recent_paths, vault_path)
+            self.recent_remotes = self._push_history(self.recent_remotes, remote_url)
+
+            self.path_input.clear()
+            self.path_input.addItems(self.recent_paths)
+            self.path_input.setCurrentText(vault_path)
+
+            self.remote_input.clear()
+            self.remote_input.addItems(self.recent_remotes)
+            self.remote_input.setCurrentText(remote_url)
+
+            self.branch_input.setText(branch)
+            self.token_input.setText(token)
+        except Exception as exc:
+            self.append_log(f"Не удалось прочитать настройки: {exc}", "err")
+        finally:
+            self._loading_config = False
+
+    def _save_config(self):
+        if self._loading_config:
+            return
+        data = {
+            "vault_path": self.path_input.currentText().strip(),
+            "remote_url": self.remote_input.currentText().strip(),
+            "branch": self.branch_input.text().strip() or "main",
+            "token": self.token_input.text().strip(),
+            "recent_paths": self.recent_paths,
+            "recent_remotes": self.recent_remotes,
+        }
+        try:
+            CONFIG_PATH.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            if sys.platform != "win32":
+                os.chmod(CONFIG_PATH, 0o600)
+        except Exception as exc:
+            self.append_log(f"Не удалось сохранить настройки: {exc}", "err")
+
+    def closeEvent(self, event):
+        self._remember_current_inputs()
+        super().closeEvent(event)
+
+    def _set_busy(self, busy: bool):
+        for btn in (
+            self.pull_btn,
+            self.push_btn,
+            self.init_btn,
+            self.browse_btn,
+            self.refresh_btn,
+        ):
+            btn.setDisabled(busy)
+
+    def browse_folder(self):
+        start_dir = self.path_input.currentText().strip() or str(Path.home())
+        selected = QFileDialog.getExistingDirectory(
+            self, "Выберите папку хранилища Obsidian", start_dir
+        )
+        if selected:
+            self.path_input.setCurrentText(selected)
+            self._on_path_changed()
+
+    def _on_path_changed(self):
+        raw_path = self.path_input.currentText().strip()
+        if raw_path:
+            vault = Path(raw_path).expanduser()
+            if vault.is_dir() and (vault / ".git").exists():
+                code, url, _ = run_git(vault, ["remote", "get-url", "origin"])
+                if code == 0 and url:
+                    self.remote_input.setCurrentText(url)
+                code, br, _ = run_git(vault, ["symbolic-ref", "--short", "HEAD"])
+                if code == 0 and br:
+                    self.branch_input.setText(br)
+        self._remember_current_inputs()
+        self.refresh_status()
+
+    def refresh_status(self):
+        raw_path = self.path_input.currentText().strip()
+        if not raw_path:
+            self.status_badge.setText("Статус: папка не выбрана")
+            return
+
+        vault = Path(raw_path).expanduser()
+        if not vault.is_dir():
+            self.status_badge.setText("Статус: папка не существует")
+            return
+
+        if not (vault / ".git").exists():
+            self.status_badge.setText(
+                "Статус: Git не инициализирован — нажмите «Инициализировать»"
+            )
+            return
+
+        _, branch, _ = run_git(vault, ["symbolic-ref", "--short", "HEAD"])
+        branch = branch or self.branch_input.text().strip() or "main"
+        _, porcelain, _ = run_git(vault, ["status", "--porcelain"])
+        changed = len([line for line in porcelain.splitlines() if line.strip()])
+
+        if changed == 0:
+            self.status_badge.setText(
+                f"Статус: готово | Ветка: {branch} | Все изменения сохранены"
+            )
+        else:
+            self.status_badge.setText(
+                f"Статус: есть несохраненные файлы ({changed}) | Ветка: {branch}"
+            )
+
+    def _run_task(self, task_fn):
+        self._remember_current_inputs()
+        self._set_busy(True)
+        self.worker = GitWorker(task_fn)
+        self.worker.log_signal.connect(self.append_log)
+        self.worker.done_signal.connect(self._on_task_done)
+        self.worker.start()
+
+    def _on_task_done(self, _ok: bool):
+        self._set_busy(False)
+        self.refresh_status()
+
+    def _validate_inputs(
+        self, require_git: bool = True
+    ) -> tuple[Path, str, str, str] | None:
+        raw_path = self.path_input.currentText().strip()
+        if not raw_path:
+            self.append_log("Укажите папку хранилища Obsidian.", "err")
+            return None
+
+        vault = Path(raw_path).expanduser()
+        if require_git and not (vault / ".git").exists():
+            self.append_log(
+                "В выбранной папке нет Git-репозитория. Сначала нажмите «Инициализировать».",
+                "err",
+            )
+            return None
+
+        remote = self.remote_input.currentText().strip()
+        branch = self.branch_input.text().strip() or "main"
+        token = self.token_input.text().strip()
+        return vault, remote, branch, token
+
+    def _log_auth_hint_if_needed(self, log, err: str):
+        if is_auth_error(err):
+            log(
+                "Нет доступа к приватному репозиторию. Вставьте Personal Access Token "
+                "в поле «Токен GitHub» (или настройте SSH-ключ).",
+                "err",
+            )
+
+    def start_init(self):
+        parsed = self._validate_inputs(require_git=False)
+        if not parsed:
+            return
+        vault, remote, branch, token = parsed
+
+        def task(log):
+            vault.mkdir(parents=True, exist_ok=True)
+            is_git = (vault / ".git").exists()
+
+            if is_git:
+                log("Папка уже является Git-репозиторием.", "info")
+                if remote:
+                    code, cur_url, _ = run_git(vault, ["remote", "get-url", "origin"])
+                    if code == 0:
+                        if cur_url != remote:
+                            log(f"$ git remote set-url origin {remote}", "cmd")
+                            c, _, err = run_git(
+                                vault, ["remote", "set-url", "origin", remote]
+                            )
+                            if c != 0:
+                                log(err, "err")
+                                return False
+                            log("URL origin обновлен.", "ok")
+                        else:
+                            log("Remote origin уже совпадает.", "ok")
+                    else:
+                        log(f"$ git remote add origin {remote}", "cmd")
+                        c, _, err = run_git(vault, ["remote", "add", "origin", remote])
+                        if c != 0:
+                            log(err, "err")
+                            return False
+                        log("Remote origin добавлен.", "ok")
+                return True
+
+            folder_is_empty = not any(vault.iterdir())
+            if folder_is_empty and remote:
+                log("Папка пуста — клонирую существующий репозиторий...", "info")
+                log(f"$ git clone {remote} .", "cmd")
+                c, out, err = run_git(vault, ["clone", remote, "."], token=token)
+                if out:
+                    log(out, "info")
+                if c != 0:
+                    log(err, "err")
+                    self._log_auth_hint_if_needed(log, err)
+                    return False
+                log("Репозиторий успешно клонирован.", "ok")
+                return True
+
+            log("$ git init", "cmd")
+            c, out, err = run_git(vault, ["init"])
+            if c != 0:
+                log(err, "err")
+                return False
+            if out:
+                log(out, "info")
+
+            run_git(vault, ["symbolic-ref", "HEAD", f"refs/heads/{branch}"])
+
+            gitignore = vault / ".gitignore"
+            if not gitignore.exists():
+                gitignore.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
+                log(
+                    "Создан .gitignore для исключения системных файлов и workspace.json.",
+                    "ok",
+                )
+
+            if remote:
+                log(f"$ git remote add origin {remote}", "cmd")
+                c, _, err = run_git(vault, ["remote", "add", "origin", remote])
+                if c != 0:
+                    log(err, "err")
+                    return False
+
+                log("$ git fetch origin", "cmd")
+                c, out, err = run_git(vault, ["fetch", "origin"], token=token)
+                if c != 0:
+                    log(f"Предупреждение при fetch: {err}", "err")
+                    self._log_auth_hint_if_needed(log, err)
+                    return False
+                if out:
+                    log(out, "info")
+
+            log(
+                "Инициализация завершена. Теперь можно нажать «Выгрузить» или «Загрузить».",
+                "ok",
+            )
+            return True
+
+        self._run_task(task)
+
+    def start_push(self):
+        parsed = self._validate_inputs(require_git=True)
+        if not parsed:
+            return
+        vault, _, branch, token = parsed
+        custom_msg = self.commit_input.text().strip()
+
+        def task(log):
+            ensure_git_identity(vault, log)
+
+            log("$ git add -A", "cmd")
+            c, _, err = run_git(vault, ["add", "-A"])
+            if c != 0:
+                log(err, "err")
+                return False
+
+            _, status_out, _ = run_git(vault, ["status", "--porcelain"])
+            if status_out:
+                now = datetime.now().strftime("%Y-%m-%d %H:%M")
+                host = socket.gethostname()
+                msg = custom_msg or f"Sync {now} ({host})"
+
+                log(f'$ git commit -m "{msg}"', "cmd")
+                c, out, err = run_git(vault, ["commit", "-m", msg])
+                if out:
+                    log(out, "info")
+                if c != 0:
+                    log(err, "err")
+                    return False
+            else:
+                log(
+                    "Локальных изменений для нового коммита нет. Отправляю текущую ветку...",
+                    "info",
+                )
+
+            head_code, _, _ = run_git(vault, ["rev-parse", "--verify", "HEAD"])
+            if head_code != 0:
+                log("В папке пока нет файлов/коммитов для выгрузки.", "err")
+                return False
+
+            run_git(vault, ["branch", "-M", branch])
+
+            log(f"$ git push --force -u origin {branch}", "cmd")
+            c, out, err = run_git(
+                vault, ["push", "--force", "-u", "origin", branch], token=token
+            )
+            if out:
+                log(out, "info")
+            if c != 0:
+                log(err, "err")
+                self._log_auth_hint_if_needed(log, err)
+                return False
+            if err:
+                log(err, "info")
+
+            log("Конспекты успешно выгружены (force push).", "ok")
+            return True
+
+        self.commit_input.clear()
+        self._run_task(task)
+
+    def start_pull(self):
+        parsed = self._validate_inputs(require_git=True)
+        if not parsed:
+            return
+        vault, _, branch, token = parsed
+
+        def task(log):
+            log(f"$ git fetch origin {branch}", "cmd")
+            c, out, err = run_git(vault, ["fetch", "origin", branch], token=token)
+            if out:
+                log(out, "info")
+            if c != 0:
+                log(err, "err")
+                self._log_auth_hint_if_needed(log, err)
+                return False
+
+            _, porcelain, _ = run_git(vault, ["status", "--porcelain"])
+            has_local_changes = bool(porcelain.strip())
+            has_head = run_git(vault, ["rev-parse", "--verify", "HEAD"])[0] == 0
+
+            if not has_local_changes:
+                log(f"$ git checkout -B {branch} origin/{branch}", "cmd")
+                c, out, err = run_git(
+                    vault, ["checkout", "-B", branch, f"origin/{branch}"]
+                )
+            elif not has_head:
+                log(f"$ git pull --allow-unrelated-histories origin {branch}", "cmd")
+                c, out, err = run_git(
+                    vault,
+                    ["pull", "--allow-unrelated-histories", "origin", branch],
+                    token=token,
+                )
+            else:
+                log(f"$ git pull --rebase --autostash origin {branch}", "cmd")
+                c, out, err = run_git(
+                    vault,
+                    ["pull", "--rebase", "--autostash", "origin", branch],
+                    token=token,
+                )
+
+            if out:
+                log(out, "info")
+            if c != 0:
+                log(err, "err")
+                if "CONFLICT" in out or "CONFLICT" in err:
+                    log(
+                        "Обнаружен конфликт с локальными правками. Решите его в заметках или откатите через `git rebase --abort`.",
+                        "err",
+                    )
+                return False
+            if err:
+                log(err, "info")
+
+            log("Конспекты успешно загружены и обновлены.", "ok")
+            return True
+
+        self._run_task(task)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyleSheet(DARK_STYLESHEET)
+    window = ObsidianSyncWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,105 @@
+name: Build Standalone Installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build app with PyInstaller
+        run: |
+          pip install PySide6 pyinstaller
+          python -m PyInstaller --onedir --windowed --name "ObsidianSync" obsidian_sync.py
+      - name: Bundle portable Git
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/fetch_git.py dist/ObsidianSync/bundled_git
+      - name: Build Inno Setup installer
+        run: iscc installer.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ObsidianSync-Windows-Setup
+          path: output/ObsidianSync-Setup-Windows.exe
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build app with PyInstaller
+        run: |
+          pip install PySide6 pyinstaller
+          python -m PyInstaller --onedir --windowed --name "obsidian-sync" obsidian_sync.py
+      - name: Bundle portable Git & build AppImage
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p AppDir/usr/bin
+          cp -r dist/obsidian-sync/* AppDir/usr/bin/
+          python scripts/fetch_git.py AppDir/usr/bin/bundled_git
+
+          cat << 'EOF' > AppDir/AppRun
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/obsidian-sync" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+
+          cat << 'EOF' > AppDir/obsidian-sync.desktop
+          [Desktop Entry]
+          Type=Application
+          Name=Obsidian Git Sync
+          Exec=obsidian-sync
+          Icon=obsidian-sync
+          Categories=Utility;
+          EOF
+
+          cat << 'EOF' > AppDir/obsidian-sync.svg
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+            <rect width="64" height="64" rx="14" fill="#6c5ce7"/>
+            <path d="M20 34l12-16 12 16-12 14z" fill="#ffffff"/>
+          </svg>
+          EOF
+
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool-x86_64.AppImage AppDir ObsidianSync-Linux-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ObsidianSync-Linux-AppImage
+          path: ObsidianSync-Linux-x86_64.AppImage
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build .app bundle
+        run: |
+          pip install PySide6 pyinstaller
+          python -m PyInstaller --onedir --windowed --name "Obsidian Git Sync" obsidian_sync.py
+      - name: Bundle portable Git & create DMG
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/fetch_git.py "dist/Obsidian Git Sync.app/Contents/Resources/bundled_git"
+          mkdir -p dmg_stage
+          cp -R "dist/Obsidian Git Sync.app" dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "Obsidian Git Sync" -srcfolder dmg_stage -ov -format UDZO ObsidianSync-macOS-arm64.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ObsidianSync-macOS-DMG
+          path: ObsidianSync-macOS-arm64.dmg
