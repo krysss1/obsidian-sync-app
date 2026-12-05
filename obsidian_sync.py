@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QIcon, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -888,10 +888,37 @@ class ObsidianSyncWindow(QMainWindow):
         self._run_task(task)
 
 
+def resolve_icon_path() -> Path | None:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    for candidate in (
+        base / "icon.png",
+        Path(__file__).resolve().parent / "icon.png",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def main():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "obsidian.git.sync.app"
+            )
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
     app.setStyleSheet(DARK_STYLESHEET)
+
+    icon_path = resolve_icon_path()
+    if icon_path:
+        app.setWindowIcon(QIcon(str(icon_path)))
+
     window = ObsidianSyncWindow()
+    if icon_path:
+        window.setWindowIcon(QIcon(str(icon_path)))
     window.show()
     sys.exit(app.exec())
 

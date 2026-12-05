@@ -16,8 +16,9 @@ jobs:
           python-version: "3.12"
       - name: Build app with PyInstaller
         run: |
-          pip install PySide6 pyinstaller
-          python -m PyInstaller --onedir --windowed --name "ObsidianSync" obsidian_sync.py
+          pip install PySide6 pyinstaller pillow
+          python scripts/make_icons.py icon.png build_icons
+          python -m PyInstaller --onedir --windowed --name "ObsidianSync" --icon build_icons/icon.ico --add-data "build_icons/icon.png;." obsidian_sync.py
       - name: Bundle portable Git
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -38,8 +39,9 @@ jobs:
           python-version: "3.12"
       - name: Build app with PyInstaller
         run: |
-          pip install PySide6 pyinstaller
-          python -m PyInstaller --onedir --windowed --name "obsidian-sync" obsidian_sync.py
+          pip install PySide6 pyinstaller pillow
+          python scripts/make_icons.py icon.png build_icons
+          python -m PyInstaller --onedir --windowed --name "obsidian-sync" --icon build_icons/icon.png --add-data "build_icons/icon.png:." obsidian_sync.py
       - name: Bundle portable Git & build AppImage
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -64,13 +66,9 @@ jobs:
           Categories=Utility;
           EOF
 
-          cat << 'EOF' > AppDir/obsidian-sync.svg
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-            <rect width="64" height="64" rx="14" fill="#6c5ce7"/>
-            <path d="M20 34l12-16 12 16-12 14z" fill="#ffffff"/>
-          </svg>
-          EOF
-          ln -s obsidian-sync.svg AppDir/.DirIcon
+          cp build_icons/icon.png AppDir/obsidian-sync.png
+          ln -s obsidian-sync.png AppDir/.DirIcon
+
           wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool-x86_64.AppImage
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool-x86_64.AppImage AppDir ObsidianSync-Linux-x86_64.AppImage
@@ -88,8 +86,9 @@ jobs:
           python-version: "3.12"
       - name: Build .app bundle
         run: |
-          pip install PySide6 pyinstaller
-          python -m PyInstaller --onedir --windowed --name "Obsidian Git Sync" obsidian_sync.py
+          pip install PySide6 pyinstaller pillow
+          python scripts/make_icons.py icon.png build_icons
+          python -m PyInstaller --onedir --windowed --name "Obsidian Git Sync" --icon build_icons/icon.icns --add-data "build_icons/icon.png:." obsidian_sync.py
       - name: Bundle portable Git & create DMG
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

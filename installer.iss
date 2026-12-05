@@ -9,6 +9,8 @@ OutputBaseFilename=ObsidianSync-Setup-Windows
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=build_icons\icon.ico
+UninstallDisplayIcon={app}\ObsidianSync.exe
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
