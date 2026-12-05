@@ -9,25 +9,49 @@ def strip_outer_white(img: Image.Image) -> Image.Image:
     w, h = rgba.size
     px = rgba.load()
 
-    def is_white(r: int, g: int, b: int, a: int) -> bool:
-        return a > 200 and r >= 235 and g >= 235 and b >= 235
+    def is_bg(r: int, g: int, b: int, a: int) -> bool:
+        if a == 0:
+            return True
+        return min(r, g, b) >= 130 and (max(r, g, b) - min(r, g, b)) <= 45
 
     visited = set()
     q = deque()
-    for corner in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
-        if is_white(*px[corner]):
-            q.append(corner)
-            visited.add(corner)
+    border = (
+        [(x, 0) for x in range(w)]
+        + [(x, h - 1) for x in range(w)]
+        + [(0, y) for y in range(h)]
+        + [(w - 1, y) for y in range(h)]
+    )
+    for pt in border:
+        if pt not in visited and is_bg(*px[pt]):
+            visited.add(pt)
+            q.append(pt)
 
     while q:
         x, y = q.popleft()
         px[x, y] = (0, 0, 0, 0)
         for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
             if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in visited:
-                r, g, b, a = px[nx, ny]
-                if a > 0 and r >= 210 and g >= 210 and b >= 210:
+                if is_bg(*px[nx, ny]):
                     visited.add((nx, ny))
                     q.append((nx, ny))
+
+    # Оставляем только основную фигуру в центре (убирает артефакты/водяные знаки по углам)
+    center = (w // 2, h // 2)
+    if px[center][3] > 0:
+        keep = {center}
+        cq = deque([center])
+        while cq:
+            x, y = cq.popleft()
+            for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in keep:
+                    if px[nx, ny][3] > 0:
+                        keep.add((nx, ny))
+                        cq.append((nx, ny))
+        for y in range(h):
+            for x in range(w):
+                if (x, y) not in keep:
+                    px[x, y] = (0, 0, 0, 0)
 
     bbox = rgba.getbbox()
     if bbox:
