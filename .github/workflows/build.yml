@@ -102,3 +102,32 @@ jobs:
         with:
           name: ObsidianSync-macOS-DMG
           path: ObsidianSync-macOS-arm64.dmg
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare app icon
+        run: |
+          pip install pillow
+          python scripts/make_icons.py icon.png build_icons
+          mkdir -p android/app/src/main/res/mipmap-xxxhdpi
+          cp build_icons/icon.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Build Android APK
+        run: |
+          gradle -p android assembleDebug
+          cp android/app/build/outputs/apk/debug/app-debug.apk ObsidianSync-Android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ObsidianSync-Android-APK
+          path: ObsidianSync-Android.apk

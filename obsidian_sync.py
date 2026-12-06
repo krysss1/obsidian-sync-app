@@ -14,14 +14,18 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QIcon, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
@@ -43,7 +47,7 @@ desktop.ini
 """
 
 DARK_STYLESHEET = """
-QMainWindow, QWidget {
+QMainWindow, QDialog, QWidget {
     background-color: #1e1e1e;
     color: #dcddde;
     font-family: "Segoe UI", "Inter", "SF Pro Text", sans-serif;
@@ -102,13 +106,18 @@ QComboBox::down-arrow {
     border-top: 5px solid #9e9ea7;
 }
 
-QComboBox QAbstractItemView {
-    background-color: #262626;
+QComboBox QAbstractItemView, QListWidget {
+    background-color: #18181b;
     border: 1px solid #3a3a3a;
+    border-radius: 6px;
     color: #ececec;
     selection-background-color: #6c5ce7;
     selection-color: #ffffff;
     outline: 0;
+}
+
+QListWidget::item {
+    padding: 6px 8px;
 }
 
 QPushButton {
@@ -137,6 +146,15 @@ QPushButton:disabled {
 QPushButton#SmallBtn {
     padding: 4px 12px;
     font-size: 12px;
+}
+
+QPushButton#DangerBtn {
+    background-color: #5c2630;
+    border: 1px solid #7a3340;
+}
+
+QPushButton#DangerBtn:hover {
+    background-color: #702e3a;
 }
 
 QPushButton#PullBtn {
@@ -187,7 +205,7 @@ def resolve_git_environment() -> tuple[str | None, dict[str, str], bool]:
         exe_dir = Path(sys.executable).resolve().parent
         candidates = [
             exe_dir / "bundled_git",
-            exe_dir.parent / "Resources" / "bundled_git",  # macOS .app bundle
+            exe_dir.parent / "Resources" / "bundled_git",
         ]
     else:
         candidates = [Path(__file__).resolve().parent / "bundled_git"]
@@ -281,6 +299,184 @@ def ensure_git_identity(vault: Path, log):
         log(f"Локально задан git user.email = {default_email}", "info")
 
 
+class GitIgnoreDialog(QDialog):
+    def __init__(self, vault: Path, log_cb, parent=None):
+        super().__init__(parent)
+        self.vault = vault.resolve()
+        self.gitignore_path = self.vault / ".gitignore"
+        self.log_cb = log_cb
+        self.setWindowTitle("Исключения (.gitignore)")
+        self.setMinimumSize(520, 440)
+        self._build_ui()
+        self._reload_list()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel(
+            "Файлы и папки из этого списка не будут выгружаться в Git-репозиторий."
+        )
+        hint.setObjectName("SectionLabel")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        # Кнопки выбора файла / папки
+        pick_row = QHBoxLayout()
+        btn_file = QPushButton("+ Добавить файл...")
+        btn_file.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_file.clicked.connect(self._add_file)
+        pick_row.addWidget(btn_file)
+
+        btn_folder = QPushButton("+ Добавить папку...")
+        btn_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_folder.clicked.connect(self._add_folder)
+        pick_row.addWidget(btn_folder)
+        layout.addLayout(pick_row)
+
+        # Ручной ввод маски
+        manual_row = QHBoxLayout()
+        self.manual_input = QLineEdit()
+        self.manual_input.setPlaceholderText("Или введите шаблон вручную (например: *.pdf, temp/)...")
+        self.manual_input.returnPressed.connect(self._add_manual)
+        manual_row.addWidget(self.manual_input)
+
+        btn_add = QPushButton("Добавить")
+        btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_add.clicked.connect(self._add_manual)
+        manual_row.addWidget(btn_add)
+        layout.addLayout(manual_row)
+
+        # Галочка отвязки уже отслеживаемых файлов
+        self.untrack_cb = QCheckBox(
+            "Убрать уже залитые файлы из Git (git rm --cached; файлы на диске останутся)"
+        )
+        self.untrack_cb.setChecked(True)
+        layout.addWidget(self.untrack_cb)
+
+        # Список текущих правил
+        self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        layout.addWidget(self.list_widget, stretch=1)
+
+        # Нижние кнопки
+        bottom_row = QHBoxLayout()
+        btn_remove = QPushButton("Удалить выбранное")
+        btn_remove.setObjectName("DangerBtn")
+        btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_remove.clicked.connect(self._remove_selected)
+        bottom_row.addWidget(btn_remove)
+
+        bottom_row.addStretch()
+
+        btn_close = QPushButton("Готово")
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.clicked.connect(self.accept)
+        bottom_row.addWidget(btn_close)
+        layout.addLayout(bottom_row)
+
+    def _read_lines(self) -> list[str]:
+        if not self.gitignore_path.exists():
+            return DEFAULT_GITIGNORE.splitlines()
+        return self.gitignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    def _write_lines(self, lines: list[str]):
+        content = "\n".join(lines).rstrip() + "\n"
+        self.gitignore_path.write_text(content, encoding="utf-8")
+
+    def _reload_list(self):
+        self.list_widget.clear()
+        for line in self._read_lines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                self.list_widget.addItem(stripped)
+
+    def _append_pattern(self, pattern: str):
+        pattern = pattern.strip().replace("\\", "/")
+        if not pattern:
+            return
+        lines = self._read_lines()
+        existing = {l.strip() for l in lines if l.strip() and not l.strip().startswith("#")}
+        if pattern in existing:
+            self.log_cb(f".gitignore уже содержит: {pattern}", "info")
+            return
+
+        lines.append(pattern)
+        self._write_lines(lines)
+        self._reload_list()
+        self.log_cb(f"Добавлено в .gitignore: {pattern}", "ok")
+
+        if self.untrack_cb.isChecked() and (self.vault / ".git").exists():
+            target = pattern.rstrip("/")
+            if target and not any(ch in target for ch in ("*", "?", "[")):
+                c, out, err = run_git(
+                    self.vault,
+                    ["rm", "-r", "--cached", "--ignore-unmatch", "--", target],
+                )
+                if c == 0 and out:
+                    self.log_cb(f"Убрано из отслеживания Git:\n{out}", "info")
+                elif c != 0 and err:
+                    self.log_cb(f"git rm --cached: {err}", "err")
+
+    def _add_file(self):
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Выберите файл для исключения", str(self.vault)
+        )
+        if not selected:
+            return
+        path = Path(selected).resolve()
+        try:
+            rel = path.relative_to(self.vault)
+        except ValueError:
+            QMessageBox.warning(
+                self, "Ошибка", "Нужно выбрать файл внутри папки хранилища Obsidian."
+            )
+            return
+        if rel.parts and rel.parts[0] == ".git":
+            return
+        self._append_pattern(rel.as_posix())
+
+    def _add_folder(self):
+        selected = QFileDialog.getExistingDirectory(
+            self, "Выберите папку для исключения", str(self.vault)
+        )
+        if not selected:
+            return
+        path = Path(selected).resolve()
+        if path == self.vault:
+            QMessageBox.warning(
+                self, "Ошибка", "Нельзя добавить в .gitignore саму корневую папку хранилища."
+            )
+            return
+        try:
+            rel = path.relative_to(self.vault)
+        except ValueError:
+            QMessageBox.warning(
+                self, "Ошибка", "Нужно выбрать папку внутри хранилища Obsidian."
+            )
+            return
+        if rel.parts and rel.parts[0] == ".git":
+            return
+        self._append_pattern(rel.as_posix().rstrip("/") + "/")
+
+    def _add_manual(self):
+        val = self.manual_input.text().strip()
+        if val:
+            self._append_pattern(val)
+            self.manual_input.clear()
+
+    def _remove_selected(self):
+        selected_items = self.list_widget.selectedItems()
+        if not selected_items:
+            return
+        to_remove = {item.text() for item in selected_items}
+        lines = [l for l in self._read_lines() if l.strip() not in to_remove]
+        self._write_lines(lines)
+        self._reload_list()
+        self.log_cb(f"Удалено из .gitignore: {', '.join(sorted(to_remove))}", "info")
+
+
 class GitWorker(QThread):
     log_signal = Signal(str, str)
     done_signal = Signal(bool)
@@ -338,6 +534,12 @@ class ObsidianSyncWindow(QMainWindow):
         title.setObjectName("Title")
         header_row.addWidget(title)
         header_row.addStretch()
+
+        self.ignore_btn = QPushButton(".gitignore")
+        self.ignore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ignore_btn.setToolTip("Добавить или убрать файлы и папки из .gitignore")
+        self.ignore_btn.clicked.connect(self.open_gitignore_dialog)
+        header_row.addWidget(self.ignore_btn)
 
         self.refresh_btn = QPushButton("Обновить статус")
         self.refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -401,7 +603,7 @@ class ObsidianSyncWindow(QMainWindow):
         repo_grid.addWidget(self.init_btn, 1, 2)
         layout.addLayout(repo_grid)
 
-        # Токен GitHub (опционально, для приватных репозиториев без настройки Git)
+        # Токен GitHub
         lbl_token = QLabel("Токен GitHub (опционально — нужен для приватного HTTPS-репо на новом ПК)")
         lbl_token.setObjectName("SectionLabel")
         layout.addWidget(lbl_token)
@@ -434,7 +636,7 @@ class ObsidianSyncWindow(QMainWindow):
         self.pull_btn.clicked.connect(self.start_pull)
         actions_row.addWidget(self.pull_btn)
 
-        self.push_btn = QPushButton("↑  Выгрузить (Force Push)")
+        self.push_btn = QPushButton("↑  Выгрузить (Commit + Push)")
         self.push_btn.setObjectName("PushBtn")
         self.push_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.push_btn.clicked.connect(self.start_push)
@@ -579,8 +781,18 @@ class ObsidianSyncWindow(QMainWindow):
             self.init_btn,
             self.browse_btn,
             self.refresh_btn,
+            self.ignore_btn,
         ):
             btn.setDisabled(busy)
+
+    def open_gitignore_dialog(self):
+        raw_path = self.path_input.currentText().strip()
+        if not raw_path or not Path(raw_path).expanduser().is_dir():
+            self.append_log("Сначала выберите существующую папку хранилища.", "err")
+            return
+        dlg = GitIgnoreDialog(Path(raw_path).expanduser(), self.append_log, self)
+        dlg.exec()
+        self.refresh_status()
 
     def browse_folder(self):
         start_dir = self.path_input.currentText().strip() or str(Path.home())
@@ -799,7 +1011,7 @@ class ObsidianSyncWindow(QMainWindow):
                     return False
             else:
                 log(
-                    "Локальных изменений для нового коммита нет. Отправляю текущую ветку...",
+                    "Локальных изменений для нового коммита нет. Проверяю синхронизацию...",
                     "info",
                 )
 
@@ -810,9 +1022,37 @@ class ObsidianSyncWindow(QMainWindow):
 
             run_git(vault, ["branch", "-M", branch])
 
-            log(f"$ git push --force -u origin {branch}", "cmd")
+            # Если ветка уже есть на сервере — сначала подтягиваем новые коммиты без перезаписи
+            ls_code, ls_out, ls_err = run_git(
+                vault, ["ls-remote", "--heads", "origin", branch], token=token
+            )
+            if ls_code != 0:
+                log(ls_err, "err")
+                self._log_auth_hint_if_needed(log, ls_err)
+                return False
+
+            if ls_out.strip():
+                log(f"$ git pull --rebase --autostash origin {branch}", "cmd")
+                c, out, err = run_git(
+                    vault,
+                    ["pull", "--rebase", "--autostash", "origin", branch],
+                    token=token,
+                )
+                if out:
+                    log(out, "info")
+                if c != 0:
+                    log(err, "err")
+                    if "CONFLICT" in out or "CONFLICT" in err:
+                        log(
+                            "Обнаружен конфликт с изменениями с другого устройства. "
+                            "Решите его в заметках или откатите через `git rebase --abort`.",
+                            "err",
+                        )
+                    return False
+
+            log(f"$ git push -u origin {branch}", "cmd")
             c, out, err = run_git(
-                vault, ["push", "--force", "-u", "origin", branch], token=token
+                vault, ["push", "-u", "origin", branch], token=token
             )
             if out:
                 log(out, "info")
@@ -823,7 +1063,7 @@ class ObsidianSyncWindow(QMainWindow):
             if err:
                 log(err, "info")
 
-            log("Конспекты успешно выгружены (force push).", "ok")
+            log("Конспекты успешно выгружены.", "ok")
             return True
 
         self.commit_input.clear()
@@ -849,7 +1089,7 @@ class ObsidianSyncWindow(QMainWindow):
             has_local_changes = bool(porcelain.strip())
             has_head = run_git(vault, ["rev-parse", "--verify", "HEAD"])[0] == 0
 
-            if not has_local_changes:
+            if not has_head and not has_local_changes:
                 log(f"$ git checkout -B {branch} origin/{branch}", "cmd")
                 c, out, err = run_git(
                     vault, ["checkout", "-B", branch, f"origin/{branch}"]
