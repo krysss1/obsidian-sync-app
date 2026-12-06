@@ -1,7 +1,6 @@
 package com.obsidian.gitsync
 
 import android.Manifest
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,7 +15,10 @@ import android.provider.DocumentsContract
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -28,12 +30,14 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.eclipse.jgit.api.Git
@@ -48,7 +52,8 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
-    private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(Dispatchers.Main + scopeJob)
     private val prefs by lazy { getSharedPreferences("obsidian_git_sync", Context.MODE_PRIVATE) }
 
     private lateinit var statusBadge: TextView
@@ -68,6 +73,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var browseBtn: Button
 
     private var busy = false
+    private var isLoadingConfig = true
 
     private val defaultGitIgnore = """
         # Obsidian локальное состояние
@@ -102,8 +108,11 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = Color.parseColor("#1E1E1E")
         window.navigationBarColor = Color.parseColor("#1E1E1E")
 
+        isLoadingConfig = true
         setContentView(buildUi())
         loadConfig()
+        isLoadingConfig = false
+
         updatePermissionBanner()
         refreshStatus()
     }
@@ -112,6 +121,11 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         updatePermissionBanner()
         refreshStatus()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
     }
 
     private fun dp(v: Int): Int =
@@ -146,7 +160,9 @@ class MainActivity : AppCompatActivity() {
         addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) { saveConfig() }
+            override fun afterTextChanged(s: Editable?) {
+                saveConfig()
+            }
         })
     }
 
@@ -243,7 +259,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(makeLabel("Ветка и инициализация"))
         val branchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         branchInput = makeInput("main").apply {
-            setText("main")
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         initBtn = makeButton("Инициализировать", "#323236", "#44444A").apply {
@@ -393,6 +408,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveConfig() {
+        if (isLoadingConfig) return
+        if (!::pathInput.isInitialized || !::remoteInput.isInitialized ||
+            !::branchInput.isInitialized || !::tokenInput.isInitialized
+        ) return
         prefs.edit()
             .putString("vault_path", pathInput.text.toString().trim())
             .putString("remote_url", remoteInput.text.toString().trim())
@@ -404,7 +423,14 @@ class MainActivity : AppCompatActivity() {
     private fun appendLog(msg: String, colorHex: String = "#C0CAF5") {
         runOnUiThread {
             val prefix = if (logView.text.isEmpty()) "" else "\n"
-            logView.append("$prefix$msg")
+            val span = SpannableString("$prefix$msg")
+            span.setSpan(
+                ForegroundColorSpan(Color.parseColor(colorHex)),
+                0,
+                span.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            logView.append(span)
             logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
         }
     }
@@ -459,7 +485,7 @@ class MainActivity : AppCompatActivity() {
     private fun runGitTask(block: () -> Unit) {
         if (busy) return
         if (!hasStoragePermission()) {
-            appendLog("Сначала выдайте разрешение на доступ ко всем файлам.")
+            appendLog("Сначала выдайте разрешение на доступ ко всем файлам.", "#F7768E")
             requestStoragePermission()
             return
         }
@@ -470,7 +496,7 @@ class MainActivity : AppCompatActivity() {
                 try {
                     block()
                 } catch (e: Exception) {
-                    appendLog("Ошибка: ${e.message ?: e.javaClass.simpleName}")
+                    appendLog("Ошибка: ${e.message ?: e.javaClass.simpleName}", "#F7768E")
                 }
             }
             setBusy(false)
@@ -484,7 +510,7 @@ class MainActivity : AppCompatActivity() {
         val branch = branchInput.text.toString().trim().ifBlank { "main" }
         val token = tokenInput.text.toString().trim()
         if (rawPath.isEmpty()) {
-            appendLog("Укажите папку хранилища Obsidian.")
+            appendLog("Укажите папку хранилища Obsidian.", "#F7768E")
             return
         }
 
@@ -501,12 +527,12 @@ class MainActivity : AppCompatActivity() {
                         val cur = cfg.getString("remote", "origin", "url")
                         if (cur == null) {
                             git.remoteAdd().setName("origin").setUri(URIish(remote)).call()
-                            appendLog("Remote origin добавлен.")
+                            appendLog("Remote origin добавлен.", "#73DACA")
                         } else if (cur != remote) {
                             git.remoteSetUrl().setRemoteName("origin").setRemoteUri(URIish(remote)).call()
-                            appendLog("URL origin обновлен.")
+                            appendLog("URL origin обновлен.", "#73DACA")
                         } else {
-                            appendLog("Remote origin уже совпадает.")
+                            appendLog("Remote origin уже совпадает.", "#73DACA")
                         }
                     }
                 }
@@ -515,31 +541,31 @@ class MainActivity : AppCompatActivity() {
 
             val isEmpty = vault.listFiles().isNullOrEmpty()
             if (isEmpty && remote.isNotBlank()) {
-                appendLog("Папка пуста — клонирую репозиторий...")
+                appendLog("Папка пуста — клонирую репозиторий...", "#7AA2F7")
                 Git.cloneRepository()
                     .setURI(remote)
                     .setDirectory(vault)
                     .setCredentialsProvider(creds)
                     .call()
                     .close()
-                appendLog("Репозиторий успешно клонирован.")
+                appendLog("Репозиторий успешно клонирован.", "#73DACA")
                 return@runGitTask
             }
 
-            appendLog("Инициализирую Git ($branch)...")
+            appendLog("Инициализирую Git ($branch)...", "#7AA2F7")
             Git.init().setDirectory(vault).setInitialBranch(branch).call().use { git ->
                 val gi = File(vault, ".gitignore")
                 if (!gi.exists()) {
                     gi.writeText(defaultGitIgnore)
-                    appendLog("Создан .gitignore.")
+                    appendLog("Создан .gitignore.", "#73DACA")
                 }
                 if (remote.isNotBlank()) {
                     git.remoteAdd().setName("origin").setUri(URIish(remote)).call()
-                    appendLog("Выполняю fetch origin...")
+                    appendLog("Выполняю fetch origin...", "#7AA2F7")
                     git.fetch().setRemote("origin").setCredentialsProvider(creds).call()
                 }
             }
-            appendLog("Инициализация завершена.")
+            appendLog("Инициализация завершена.", "#73DACA")
         }
     }
 
@@ -548,7 +574,7 @@ class MainActivity : AppCompatActivity() {
         val branch = branchInput.text.toString().trim().ifBlank { "main" }
         val token = tokenInput.text.toString().trim()
         if (rawPath.isEmpty() || !File(rawPath, ".git").exists()) {
-            appendLog("В папке нет Git-репозитория. Нажмите «Инициализировать».")
+            appendLog("В папке нет Git-репозитория. Нажмите «Инициализировать».", "#F7768E")
             return
         }
 
@@ -556,12 +582,12 @@ class MainActivity : AppCompatActivity() {
             val vault = File(rawPath)
             val creds = makeCreds(token)
             Git.open(vault).use { git ->
-                appendLog("$ git fetch origin $branch")
+                appendLog("$ git fetch origin $branch", "#7AA2F7")
                 git.fetch().setRemote("origin").setCredentialsProvider(creds).call()
 
                 val hasHead = git.repository.resolve("HEAD") != null
                 if (!hasHead) {
-                    appendLog("$ git checkout -b $branch origin/$branch")
+                    appendLog("$ git checkout -b $branch origin/$branch", "#7AA2F7")
                     git.checkout()
                         .setCreateBranch(true)
                         .setName(branch)
@@ -574,7 +600,7 @@ class MainActivity : AppCompatActivity() {
                         git.stashCreate().setIncludeUntracked(true).call()
                     } else null
 
-                    appendLog("$ git pull --rebase origin $branch")
+                    appendLog("$ git pull --rebase origin $branch", "#7AA2F7")
                     val res = git.pull()
                         .setRemote("origin")
                         .setRemoteBranchName(branch)
@@ -583,7 +609,7 @@ class MainActivity : AppCompatActivity() {
                         .call()
 
                     if (!res.isSuccessful) {
-                        appendLog("Pull не удался (возможно, конфликт слияния).")
+                        appendLog("Pull не удался (возможно, конфликт слияния).", "#F7768E")
                         return@runGitTask
                     }
 
@@ -593,7 +619,7 @@ class MainActivity : AppCompatActivity() {
                         git.stashDrop().call()
                     }
                 }
-                appendLog("Конспекты успешно загружены и обновлены.")
+                appendLog("Конспекты успешно загружены и обновлены.", "#73DACA")
             }
         }
     }
@@ -604,7 +630,7 @@ class MainActivity : AppCompatActivity() {
         val token = tokenInput.text.toString().trim()
         val customMsg = commitInput.text.toString().trim()
         if (rawPath.isEmpty() || !File(rawPath, ".git").exists()) {
-            appendLog("В папке нет Git-репозитория. Нажмите «Инициализировать».")
+            appendLog("В папке нет Git-репозитория. Нажмите «Инициализировать».", "#F7768E")
             return
         }
 
@@ -614,15 +640,14 @@ class MainActivity : AppCompatActivity() {
             val vault = File(rawPath)
             val creds = makeCreds(token)
             Git.open(vault).use { git ->
-                // Stage new/modified AND deleted files (аналог git add -A)
-                appendLog("$ git add -A")
+                appendLog("$ git add -A", "#7AA2F7")
                 git.add().addFilepattern(".").call()
                 git.add().setUpdate(true).addFilepattern(".").call()
 
                 val status = git.status().call()
                 val hasChanges = status.added.isNotEmpty() ||
-                    status.changed.isNotEmpty() ||
-                    status.removed.isNotEmpty()
+                        status.changed.isNotEmpty() ||
+                        status.removed.isNotEmpty()
 
                 if (hasChanges) {
                     val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
@@ -631,7 +656,7 @@ class MainActivity : AppCompatActivity() {
                     val author = "android"
                     val email = "android@obsidian.local"
 
-                    appendLog("$ git commit -m \"$msg\"")
+                    appendLog("$ git commit -m \"$msg\"", "#7AA2F7")
                     git.commit()
                         .setAuthor(author, email)
                         .setCommitter(author, email)
@@ -642,7 +667,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (git.repository.resolve("HEAD") == null) {
-                    appendLog("Нет коммитов для выгрузки.")
+                    appendLog("Нет коммитов для выгрузки.", "#F7768E")
                     return@runGitTask
                 }
 
@@ -650,7 +675,6 @@ class MainActivity : AppCompatActivity() {
                     git.branchRename().setNewName(branch).call()
                 }
 
-                // Подтягиваем удаленные коммиты перед обычным push (без force)
                 val remoteRefs = git.lsRemote()
                     .setRemote("origin")
                     .setHeads(true)
@@ -659,7 +683,7 @@ class MainActivity : AppCompatActivity() {
 
                 val remoteBranchExists = remoteRefs.any { it.name == "refs/heads/$branch" }
                 if (remoteBranchExists) {
-                    appendLog("$ git pull --rebase origin $branch")
+                    appendLog("$ git pull --rebase origin $branch", "#7AA2F7")
                     val pullRes = git.pull()
                         .setRemote("origin")
                         .setRemoteBranchName(branch)
@@ -667,12 +691,12 @@ class MainActivity : AppCompatActivity() {
                         .setCredentialsProvider(creds)
                         .call()
                     if (!pullRes.isSuccessful) {
-                        appendLog("Не удалось подтянуть удаленные изменения (конфликт). Push отменен.")
+                        appendLog("Не удалось подтянуть удаленные изменения (конфликт). Push отменен.", "#F7768E")
                         return@runGitTask
                     }
                 }
 
-                appendLog("$ git push origin $branch")
+                appendLog("$ git push origin $branch", "#7AA2F7")
                 val pushResults = git.push()
                     .setRemote("origin")
                     .setRefSpecs(RefSpec("$branch:$branch"))
@@ -685,12 +709,12 @@ class MainActivity : AppCompatActivity() {
                         if (upd.status != RemoteRefUpdate.Status.OK &&
                             upd.status != RemoteRefUpdate.Status.UP_TO_DATE
                         ) {
-                            appendLog("Push отклонен: ${upd.status} ${upd.message.orEmpty()}")
+                            appendLog("Push отклонен: ${upd.status} ${upd.message.orEmpty()}", "#F7768E")
                             return@runGitTask
                         }
                     }
                 }
-                appendLog("Конспекты успешно выгружены.")
+                appendLog("Конспекты успешно выгружены.", "#73DACA")
             }
         }
     }
@@ -720,7 +744,7 @@ class MainActivity : AppCompatActivity() {
 
         lines.add(pattern)
         writeGitIgnoreLines(vault, lines)
-        appendLog("Добавлено в .gitignore: $pattern")
+        appendLog("Добавлено в .gitignore: $pattern", "#73DACA")
 
         if (untrackFromGit && File(vault, ".git").exists()) {
             val target = pattern.trimEnd('/')
@@ -729,7 +753,7 @@ class MainActivity : AppCompatActivity() {
                     try {
                         Git.open(vault).use { git ->
                             git.rm().setCached(true).addFilepattern(target).call()
-                            appendLog("Убрано из отслеживания Git (файлы на телефоне сохранены): $target")
+                            appendLog("Убрано из отслеживания Git (файлы сохранены): $target")
                         }
                     } catch (_: Exception) {
                     }
@@ -745,7 +769,7 @@ class MainActivity : AppCompatActivity() {
         val rawPath = pathInput.text.toString().trim()
         val vault = File(rawPath)
         if (rawPath.isEmpty() || !vault.exists() || !vault.isDirectory) {
-            appendLog("Сначала выберите существующую папку хранилища.")
+            appendLog("Сначала выберите существующую папку хранилища.", "#F7768E")
             return
         }
 
