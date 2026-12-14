@@ -201,6 +201,14 @@ def resolve_git_environment() -> tuple[str | None, dict[str, str], bool]:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
 
+    # Фикс конфликта OpenSSL/libcurl в Linux AppImage (PyInstaller подменяет LD_LIBRARY_PATH)
+    if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+        lp_orig = env.get("LD_LIBRARY_PATH_ORIG")
+        if lp_orig:
+            env["LD_LIBRARY_PATH"] = lp_orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         candidates = [
